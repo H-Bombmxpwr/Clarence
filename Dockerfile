@@ -9,4 +9,9 @@ COPY . .
 
 # Persistent data (mount a volume here and set DATA_DIR=/data)
 ENV DATA_DIR=/data
+# Lower idle RAM: fewer glibc malloc arenas (big win for Python), no .pyc writes, unbuffered logs
+ENV MALLOC_ARENA_MAX=2 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MPLBACKEND=Agg
 CMD ["python", "main.py"]

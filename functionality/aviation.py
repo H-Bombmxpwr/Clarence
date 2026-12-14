@@ -101,7 +101,7 @@ def flag(country_code: Optional[str]) -> str:
 
 # ---------------------------------------------------------------------------- airports (OurAirports)
 
-@dataclass
+@dataclass(slots=True)  # ~45k of these stay in memory; slots roughly halves their size
 class Airport:
     ident: str
     type: str

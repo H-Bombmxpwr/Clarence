@@ -6,13 +6,15 @@ from typing import Literal
 import discord
 from discord import app_commands
 from discord.ext import commands
-from matplotlib.figure import Figure
 
 from functionality.functions import collatz
 from functionality.structures import Bits
 
 
 def render_latex(expr: str) -> BytesIO:
+    # Imported lazily: matplotlib adds ~40MB of RAM, and this is the only command that uses it
+    from matplotlib.figure import Figure
+
     # Figure (not pyplot) is safe to use from a worker thread
     fig = Figure(figsize=(10, 2))
     fig.text(0.5, 0.5, f"${expr}$", fontsize=30, color="black", ha="center", va="center")

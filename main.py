@@ -52,8 +52,13 @@ log = logging.getLogger("clarence")
 
 class Clarence(commands.Bot):
     def __init__(self):
+        # Presence updates are by far the noisiest gateway event (every status/game change of every member)
+        # and caching them costs memory + CPU around the clock, so they're off unless PRESENCE_INTENT=1.
+        intents = discord.Intents.all()
+        intents.presences = os.getenv("PRESENCE_INTENT", "").lower() in ("1", "true", "yes")
         # Slash-command only: the prefix is never used, but commands.Bot requires one
-        super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.all(), help_command=None)
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None,
+                         max_messages=int(os.getenv("MESSAGE_CACHE", "500")))
         self.session: aiohttp.ClientSession = None
         self.dev_guild = discord.Object(DEV_GUILD_ID) if DEV_GUILD_ID else None
         self.command_ids: dict[str, int] = {}
