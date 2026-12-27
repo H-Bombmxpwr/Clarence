@@ -65,7 +65,11 @@ Clarence runs as **two services** in one Railway project.
 - New service from the same repo with **Root Directory** = `lavalink`. It builds `lavalink/Dockerfile`.
 - Variables: `LAVALINK_SERVER_PASSWORD=<something secret>`, `SERVER_ADDRESS=::` (for Railway private networking).
 - On the bot service set `LAVALINK_URI=http://<lavalink-service-name>.railway.internal:2333` and `LAVALINK_PASSWORD` to the same secret.
-- Give it ~512 MB–1 GB RAM.
+- Give it ~512 MB RAM.
+- **Settings → Serverless: turn it on, then redeploy.** The bot disconnects from Lavalink ~2 minutes after music
+  stops, Railway puts the service to sleep 5–10 minutes later, and the next `/play` wakes it. Lavalink is a Java
+  server that holds a few hundred MB even when idle, so this is most of the hosting bill. The trade-off is that the first
+  `/play` after a quiet spell waits for Lavalink to boot. Leave Serverless **off** for the bot service.
 
 ### About YouTube
 No cookies, OAuth or YouTube accounts are used. Lavalink's [youtube-source](https://github.com/lavalink-devs/youtube-source)

@@ -6,6 +6,10 @@ Needs a Lavalink v4 server — see lavalink/ and the README. Configure with:
   LAVALINK_URI       (default http://localhost:2333)
   LAVALINK_PASSWORD  (default youshallnotpass)
 
+The bot only holds a connection to Lavalink while music is in use. That lets Railway's "Serverless"
+setting put the Lavalink service to sleep (its idle RAM is most of the hosting bill); the next
+/play wakes it up again.
+
 No YouTube cookies/accounts are used. If YouTube refuses a track (common on datacenter IPs),
 the bot automatically retries the same song from SoundCloud.
 """
@@ -16,10 +20,11 @@ import re
 import time
 from typing import Optional, cast
 
+import aiohttp
 import discord
 import wavelink
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from functionality.lyrics import fetch_lyrics
 from functionality.store import JsonStore
@@ -33,6 +38,8 @@ if not URL_RE.match(LAVALINK_URI):
     # e.g. "lavalink.railway.internal:2333" — aiohttp needs a scheme
     LAVALINK_URI = f"http://{LAVALINK_URI}"
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "youshallnotpass")
+LAVALINK_WAKE_TIMEOUT = 90  # seconds; a sleeping Lavalink has to boot its JVM first
+LAVALINK_IDLE_SECONDS = 120  # disconnect from Lavalink after this long with no players
 MAX_PLAYLIST = 500
 EMBED_COLOR = 0x1db954
 # Discord rate-limits message edits, and Lavalink only reports the position every 5s anyway
@@ -196,33 +203,99 @@ class Music(commands.Cog):
         self.settings = JsonStore("music.json")  # per-guild volume
         self._alone_tasks: dict[int, asyncio.Task] = {}
         self._play_locks: dict[int, asyncio.Lock] = {}
+        self._node_lock = asyncio.Lock()
+        self._node_used = 0.0  # time.monotonic() of the last time music was needed
+        self._closing = False
+        self._wake_task: Optional[asyncio.Task] = None
+        self._http: Optional[aiohttp.ClientSession] = None
         guild_only_cog(self)
 
     async def cog_load(self):
-        if not wavelink.Pool.nodes:
-            node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD, inactive_player_timeout=300)
-            # Pool.connect retries until Lavalink is reachable, so don't block startup on it
-            asyncio.create_task(self._connect_node(node))
-
-    async def _connect_node(self, node: wavelink.Node):
-        await self.bot.wait_until_ready()
-        try:
-            await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
-        except Exception:
-            log.exception("Could not connect to Lavalink at %s", LAVALINK_URI)
+        self._http = aiohttp.ClientSession()
+        self.release_idle_node.start()
 
     async def cog_unload(self):
+        self.release_idle_node.cancel()
+        if self._wake_task:
+            self._wake_task.cancel()
         for vc in list(self.bot.voice_clients):
             await vc.disconnect(force=True)
+        await self._close_nodes()
+        await self._http.close()
+
+    # ------------------------------------------------------------------ Lavalink connection
+
+    async def ensure_node(self) -> bool:
+        """Connect to Lavalink if we aren't already, waking the service if it's asleep. Returns False on failure."""
+        self._node_used = time.monotonic()
+        if self.node_ready():
+            return True
+        async with self._node_lock:
+            if self.node_ready():  # someone else connected while we waited
+                return True
+            try:
+                async with asyncio.timeout(LAVALINK_WAKE_TIMEOUT):
+                    # wavelink may be mid-reconnect after a dropped connection: let it finish
+                    while any(n.status is wavelink.NodeStatus.CONNECTING for n in wavelink.Pool.nodes.values()):
+                        await asyncio.sleep(0.5)
+                    if self.node_ready():
+                        return True
+                    # Players from a lost connection can't be used with a new one
+                    for vc in list(self.bot.voice_clients):
+                        await vc.disconnect(force=True)
+                    await self._close_nodes()
+
+                    await self._wait_for_lavalink()
+                    # Finite retries, so a dead connection can't keep a sleeping Lavalink awake forever
+                    node = wavelink.Node(uri=LAVALINK_URI, password=LAVALINK_PASSWORD, session=self._http,
+                                         retries=10, inactive_player_timeout=300)
+                    await wavelink.Pool.connect(nodes=[node], client=self.bot, cache_capacity=100)
+                    while node.status is wavelink.NodeStatus.CONNECTING:  # until Lavalink's "ready" message
+                        await asyncio.sleep(0.1)
+            except TimeoutError:
+                log.error("Lavalink at %s didn't respond within %ss", LAVALINK_URI, LAVALINK_WAKE_TIMEOUT)
+            except Exception:
+                log.exception("Could not connect to Lavalink at %s", LAVALINK_URI)
+            self._node_used = time.monotonic()
+            return self.node_ready()
+
+    async def _wait_for_lavalink(self):
+        """Poll until Lavalink answers. The first request is what wakes the service, and may fail while it boots."""
+        while True:
+            try:
+                async with self._http.get(f"{LAVALINK_URI}/version", headers={"Authorization": LAVALINK_PASSWORD},
+                                          timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    if r.status < 500:
+                        return  # a wrong password (401/403) is reported by Pool.connect
+            except (aiohttp.ClientError, TimeoutError):
+                pass
+            await asyncio.sleep(1)
+
+    async def _close_nodes(self):
+        self._closing = True  # nodes still report CONNECTED while they shut down
+        try:
+            for node in wavelink.Pool.nodes.values():
+                await node.close(eject=True)
+        finally:
+            self._closing = False
+
+    @tasks.loop(minutes=1)
+    async def release_idle_node(self):
+        """Drop the Lavalink connection when nobody is using music, so the service can go to sleep."""
+        if self.bot.voice_clients:
+            self._node_used = time.monotonic()
+        elif self.node_ready() and time.monotonic() - self._node_used > LAVALINK_IDLE_SECONDS:
+            async with self._node_lock:
+                await self._close_nodes()
+            log.info("Disconnected from idle Lavalink")
 
     # ------------------------------------------------------------------ helpers
 
     def volume_for(self, guild_id: int) -> int:
         return self.settings.guild(guild_id).get("volume", 60)
 
-    @staticmethod
-    def node_ready() -> bool:
-        return any(n.status is wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values())
+    def node_ready(self) -> bool:
+        return not self._closing and any(n.status is wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values())
 
     async def get_player(self, interaction: discord.Interaction, *, connect: bool = False) -> Optional[MusicPlayer]:
         """Validate voice state and return the guild's player (optionally connecting). Sends an error and returns None on failure."""
@@ -232,14 +305,20 @@ class Music(commands.Cog):
             else:
                 await interaction.response.send_message(f"{msg}", ephemeral=True)
 
-        if not self.node_ready():
-            await fail("The music server (Lavalink) isn't connected right now. Try again in a minute.")
-            return None
         voice = interaction.user.voice
         player = cast(Optional[MusicPlayer], interaction.guild.voice_client)
 
         if not voice or not voice.channel:
             await fail("Join a voice channel first.")
+            return None
+        if connect:
+            # Can take a while if Lavalink is asleep, so callers that connect must defer first
+            if not await self.ensure_node():
+                await fail("The music server (Lavalink) isn't responding right now. Try again in a minute.")
+                return None
+            player = cast(Optional[MusicPlayer], interaction.guild.voice_client)  # may have changed while waking
+        elif player and not self.node_ready():
+            await fail("The music server (Lavalink) is reconnecting. Try again in a minute.")
             return None
         if player and player.connected:
             if player.channel != voice.channel:
@@ -535,7 +614,13 @@ class Music(commands.Cog):
     # ------------------------------------------------------------------ autocomplete
 
     async def query_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        if len(current) < 3 or URL_RE.match(current) or not self.node_ready():
+        if len(current) < 3 or URL_RE.match(current):
+            return []
+        self._node_used = time.monotonic()
+        if not self.node_ready():
+            # Start waking Lavalink while they're still typing, so /play has less to wait for
+            if not self._wake_task or self._wake_task.done():
+                self._wake_task = asyncio.create_task(self.ensure_node())
             return []
         try:
             results = await asyncio.wait_for(wavelink.Playable.search(current), timeout=2.5)
@@ -572,10 +657,11 @@ class Music(commands.Cog):
 
     @app_commands.command(description="Join your voice channel")
     async def join(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         player = await self.get_player(interaction, connect=True)
         if player:
             player.home = interaction.channel
-            await interaction.response.send_message(f"Joined {player.channel.mention}")
+            await interaction.followup.send(f"Joined {player.channel.mention}")
 
     @app_commands.command(description="Leave the voice channel and clear the queue")
     async def leave(self, interaction: discord.Interaction):

@@ -166,7 +166,7 @@ class Flight(commands.Cog):
         return ap
 
     async def airport_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        if not av.airport_db.airports:
+        if not av.airport_db.ready:
             return []
         return [app_commands.Choice(name=f"{av.flag(a.country)} {a.label}"[:100], value=(a.iata or a.code))
                 for a in av.airport_db.search(current, 25)]
